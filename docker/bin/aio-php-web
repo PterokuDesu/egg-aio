@@ -66,6 +66,7 @@ is_on "${CLOUDFLARE:-0}" && REAL_IP="include $LIB/nginx/cloudflare.conf;"
 
 render() {
     sed -e "s|@@HOME@@|$HOME_DIR|g" \
+        -e "s|@@TMP@@|$TMPD|g" \
         -e "s|@@LIB@@|$LIB|g" \
         -e "s|@@PORT@@|$PORT|g" \
         -e "s|@@DOCROOT@@|$DOCROOT|g" \
