@@ -53,7 +53,7 @@ RUN set -eu; . /opt/aio/lib/runtimes.sh; \
     rt_install_java   "$JAVA_DEFAULT"   /opt/rt/java/$JAVA_DEFAULT; \
     rt_install_ruby   "$RUBY_DEFAULT"   /opt/rt/ruby/$RUBY_DEFAULT
 
-ENV PATH=/opt/rt/node/${NODE_DEFAULT}/bin:/opt/rt/python/${PYTHON_DEFAULT}/bin:/opt/rt/go/${GO_DEFAULT}/bin:/opt/rt/java/${JAVA_DEFAULT}/bin:/opt/rt/ruby/${RUBY_DEFAULT}/bin:/usr/local/bin:/usr/bin:/bin
+ENV PATH=/opt/rt/node/${NODE_DEFAULT}/bin:/opt/rt/python/${PYTHON_DEFAULT}/bin:/opt/rt/go/${GO_DEFAULT}/bin:/opt/rt/java/${JAVA_DEFAULT}/bin:/opt/rt/ruby/${RUBY_DEFAULT}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN set -eux; \
     case "$(uname -m)" in x86_64) b=x64; d=x86_64;; aarch64) b=aarch64; d=aarch64;; *) exit 1;; esac; \
