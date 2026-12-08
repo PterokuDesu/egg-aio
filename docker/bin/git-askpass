@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$1" in
+    *sername*) printf '%s\n' "${GIT_USERNAME:-}" ;;
+    *)         printf '%s\n' "${GIT_ACCESS_TOKEN:-}" ;;
+esac

@@ -1,0 +1,74 @@
+name: Build image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['Dockerfile', 'docker/**', 'tests/**', '.github/workflows/build.yml']
+  schedule:
+    - cron: '0 3 1 * *'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: ${{ matrix.runtime }} ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runtime: node, version: '26'}
+          - {runtime: node, version: '25'}
+          - {runtime: node, version: '24'}
+          - {runtime: node, version: '22'}
+          - {runtime: node, version: '20'}
+          - {runtime: python, version: '3.15'}
+          - {runtime: python, version: '3.14'}
+          - {runtime: python, version: '3.13'}
+          - {runtime: python, version: '3.12'}
+          - {runtime: python, version: '3.11'}
+          - {runtime: python, version: '3.10'}
+          - {runtime: go, version: '1.27'}
+          - {runtime: go, version: '1.26'}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Nama owner huruf kecil (syarat ghcr.io)
+        run: echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build (lokal, untuk diuji)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: aio-test:${{ matrix.runtime }}-${{ matrix.version }}
+          build-args: |
+            RUNTIME=${{ matrix.runtime }}
+            VERSION=${{ matrix.version }}
+          cache-from: type=gha,scope=aio-${{ matrix.runtime }}-${{ matrix.version }}
+          cache-to: type=gha,mode=max,scope=aio-${{ matrix.runtime }}-${{ matrix.version }}
+
+      - name: Smoke test
+        run: bash tests/smoke.sh aio-test:${{ matrix.runtime }}-${{ matrix.version }} ${{ matrix.runtime }}
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push (hanya jika uji lulus)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ env.OWNER }}/egg-aio:${{ matrix.runtime }}-${{ matrix.version }}
+          build-args: |
+            RUNTIME=${{ matrix.runtime }}
+            VERSION=${{ matrix.version }}
+          cache-from: type=gha,scope=aio-${{ matrix.runtime }}-${{ matrix.version }}

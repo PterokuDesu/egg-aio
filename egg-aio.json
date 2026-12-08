@@ -1,0 +1,133 @@
+{
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-08T00:47:51+00:00",
+    "name": "AIO (All-in-One)",
+    "author": "support@pterokudesu.com",
+    "description": "Runtime lengkap untuk bot dan aplikasi: Node.js (plus Bun, Deno, PM2, Chromium), Python (plus uv), Go. Sudah termasuk FFmpeg, ImageMagick, libvips, WebP, Tesseract OCR, dan Redis opsional. Pilih versi lewat Docker Image.",
+    "features": null,
+    "docker_images": {
+        "Node.js 24 (LTS)": "ghcr.io/pterokudesu/egg-aio:node-24",
+        "Node.js 26 (LTS)": "ghcr.io/pterokudesu/egg-aio:node-26",
+        "Node.js 22 (LTS)": "ghcr.io/pterokudesu/egg-aio:node-22",
+        "Node.js 25 (EOL)": "ghcr.io/pterokudesu/egg-aio:node-25",
+        "Node.js 20 (EOL)": "ghcr.io/pterokudesu/egg-aio:node-20",
+        "Python 3.13": "ghcr.io/pterokudesu/egg-aio:python-3.13",
+        "Python 3.15": "ghcr.io/pterokudesu/egg-aio:python-3.15",
+        "Python 3.14": "ghcr.io/pterokudesu/egg-aio:python-3.14",
+        "Python 3.12": "ghcr.io/pterokudesu/egg-aio:python-3.12",
+        "Python 3.11": "ghcr.io/pterokudesu/egg-aio:python-3.11",
+        "Python 3.10 (EOL)": "ghcr.io/pterokudesu/egg-aio:python-3.10",
+        "Go 1.27": "ghcr.io/pterokudesu/egg-aio:go-1.27",
+        "Go 1.26": "ghcr.io/pterokudesu/egg-aio:go-1.26"
+    },
+    "file_denylist": [],
+    "startup": "aio-start",
+    "config": {
+        "files": "{}",
+        "startup": "{\n    \"done\": \"Menjalankan aplikasi\",\n    \"userInteraction\": []\n}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/sh\nmkdir -p /mnt/server\necho \"Instalasi selesai. Upload file project, isi CMD_RUN, lalu nyalakan server.\"\n",
+            "container": "ghcr.io/pterodactyl/installers:alpine",
+            "entrypoint": "ash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Perintah menjalankan",
+            "description": "Perintah untuk menjalankan aplikasi, contoh: node index.js, npm start, python main.py, go run ., bun run index.ts. Kosongkan untuk deteksi otomatis (npm start, index.js, main.py, dst).",
+            "env_variable": "CMD_RUN",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:300",
+            "field_type": "text"
+        },
+        {
+            "name": "Alamat repo Git",
+            "description": "Isi untuk clone otomatis saat server pertama dinyalakan (folder harus kosong). Contoh: https://github.com/user/repo.git",
+            "env_variable": "GIT_ADDRESS",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:300",
+            "field_type": "text"
+        },
+        {
+            "name": "Branch Git",
+            "description": "Kosongkan untuk branch default repo.",
+            "env_variable": "GIT_BRANCH",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:100",
+            "field_type": "text"
+        },
+        {
+            "name": "Username Git",
+            "description": "Hanya untuk repo private.",
+            "env_variable": "GIT_USERNAME",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:100",
+            "field_type": "text"
+        },
+        {
+            "name": "Token akses Git",
+            "description": "Hanya untuk repo private. Pakai Personal Access Token, bukan password akun. Token tidak ditulis ke file di server.",
+            "env_variable": "GIT_ACCESS_TOKEN",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:300",
+            "field_type": "text"
+        },
+        {
+            "name": "Auto update (git pull)",
+            "description": "0 = tidak, 1 = ya. Tarik perubahan terbaru dari repo setiap server dinyalakan.",
+            "env_variable": "AUTO_UPDATE",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Pasang dependensi otomatis",
+            "description": "0 = tidak, 1 = ya. Node.js: npm/pnpm/yarn/bun sesuai file lock. Python: requirements.txt ke folder .venv. Go: go mod download. Hanya dijalankan ulang jika file dependensi berubah.",
+            "env_variable": "INSTALL_DEPS",
+            "default_value": "1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Redis lokal",
+            "description": "off = tidak, local = jalankan Redis di dalam server ini (127.0.0.1:6379, REDIS_URL otomatis tersedia). Memakai sebagian RAM server.",
+            "env_variable": "REDIS_MODE",
+            "default_value": "off",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:off,local",
+            "field_type": "text"
+        },
+        {
+            "name": "Perintah console",
+            "description": "0 = tidak, 1 = ya. Jika aktif, perintah yang kamu ketik di Console panel dijalankan di folder server (contoh: npm install paket, pm2 list). Aplikasi tidak menerima input dari Console saat ini aktif.",
+            "env_variable": "ENABLE_CONSOLE",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        }
+    ]
+}

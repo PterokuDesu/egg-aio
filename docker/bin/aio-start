@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -u
+
+HOME_DIR="${AIO_HOME:-/home/container}"
+RUNTIME="${AIO_RUNTIME:-node}"
+cd "$HOME_DIR" || exit 1
+
+G=$'\033[0;32m'; Y=$'\033[1;33m'; R=$'\033[0;31m'; D=$'\033[2m'; N=$'\033[0m'
+ok()   { echo -e "${G}[OK]${N} $*"; }
+warn() { echo -e "${Y}[PERINGATAN]${N} $*"; }
+err()  { echo -e "${R}[ERROR]${N} $*"; }
+step() { echo -e "${D}> $*${N}"; }
+is_on() { [ "${1:-0}" = "1" ] || [ "${1:-0}" = "true" ]; }
+
+MEM="${SERVER_MEMORY:-512}"
+[[ "$MEM" =~ ^[0-9]+$ ]] && [ "$MEM" -gt 0 ] || MEM=512
+
+mkdir -p "$HOME_DIR/.aio" "$HOME_DIR/.cache" "$HOME_DIR/tmp"
+export TMPDIR="${TMPDIR:-/tmp}"
+
+if [ -n "${GIT_ACCESS_TOKEN:-}" ]; then export GIT_ASKPASS=/usr/local/bin/git-askpass; fi
+export GIT_TERMINAL_PROMPT=0
+
+has_user_files() { [ -n "$(find "$HOME_DIR" -mindepth 1 -maxdepth 1 ! -name '.*' -print -quit)" ]; }
+
+if [ -n "${GIT_ADDRESS:-}" ]; then
+    if [ ! -d "$HOME_DIR/.git" ]; then
+        if ! has_user_files; then
+            step "Clone repository..."
+            branch_args=()
+            [ -n "${GIT_BRANCH:-}" ] && branch_args=(--branch "$GIT_BRANCH")
+            rm -rf "$HOME_DIR/.aio/clone"
+            if timeout 300 git clone --depth 1 "${branch_args[@]}" "$GIT_ADDRESS" "$HOME_DIR/.aio/clone"; then
+                cp -a "$HOME_DIR/.aio/clone/." "$HOME_DIR/"
+                rm -rf "$HOME_DIR/.aio/clone"
+                ok "Repository berhasil di-clone."
+            else
+                err "Clone gagal. Cek alamat repo, branch, username, dan token."
+                rm -rf "$HOME_DIR/.aio/clone"
+            fi
+        else
+            warn "Folder server sudah berisi file dan bukan repo Git, clone dilewati."
+        fi
+    elif is_on "${AUTO_UPDATE:-0}"; then
+        step "Auto update (git pull)..."
+        if timeout 180 git pull --ff-only; then
+            ok "Repository sudah terbaru."
+        else
+            warn "git pull gagal (ada perubahan lokal atau konflik). Server tetap dijalankan."
+        fi
+    fi
+fi
+
+stamp_ok() { [ -f "$HOME_DIR/.aio/$1.stamp" ] && [ "$(cat "$HOME_DIR/.aio/$1.stamp")" = "$2" ]; }
+stamp_set() { printf '%s' "$2" > "$HOME_DIR/.aio/$1.stamp"; }
+hash_of() { cat "$@" 2>/dev/null | sha256sum | cut -d' ' -f1; }
+
+install_node_deps() {
+    [ -f package.json ] || return 0
+    local mgr="npm" lock=""
+    if   [ -f pnpm-lock.yaml ]; then mgr="pnpm"; lock="pnpm-lock.yaml"
+    elif [ -f yarn.lock ];      then mgr="yarn"; lock="yarn.lock"
+    elif [ -f bun.lockb ];      then mgr="bun";  lock="bun.lockb"
+    elif [ -f bun.lock ];       then mgr="bun";  lock="bun.lock"
+    elif [ -f package-lock.json ]; then lock="package-lock.json"
+    fi
+    local sum
+    sum="$(hash_of package.json ${lock:+"$lock"})-$(node -v)"
+    if [ -d node_modules ] && stamp_ok node "$sum"; then return 0; fi
+    step "Memasang dependensi dengan $mgr..."
+    local rc=0
+    case "$mgr" in
+        pnpm) pnpm install --no-frozen-lockfile || rc=$? ;;
+        yarn) yarn install || rc=$? ;;
+        bun)  bun install || rc=$? ;;
+        *)    npm install --no-audit --no-fund || rc=$? ;;
+    esac
+    if [ "$rc" -eq 0 ]; then stamp_set node "$sum"; ok "Dependensi terpasang."
+    else warn "Pemasangan dependensi gagal ($mgr, kode $rc). Server tetap dijalankan."; fi
+}
+
+install_python_deps() {
+    local ver
+    ver="$(python3 -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])')"
+    if [ -f requirements.txt ]; then
+        if [ -d .venv ] && [ "$(cat .venv/.aio-python 2>/dev/null)" != "$ver" ]; then
+            step "Versi Python berubah ($ver), membuat ulang .venv..."
+            rm -rf .venv
+        fi
+        if [ ! -d .venv ]; then
+            uv venv --quiet --python "$(command -v python3)" .venv || { warn "Gagal membuat .venv."; return 0; }
+            echo "$ver" > .venv/.aio-python
+        fi
+        local sum; sum="$(hash_of requirements.txt)-$ver"
+        if ! stamp_ok python "$sum"; then
+            step "Memasang requirements.txt..."
+            if VIRTUAL_ENV="$HOME_DIR/.venv" uv pip install --quiet -r requirements.txt; then
+                stamp_set python "$sum"; ok "Dependensi terpasang."
+            else
+                warn "Pemasangan requirements.txt gagal. Server tetap dijalankan."
+            fi
+        fi
+    fi
+    if [ -d .venv ]; then
+        export VIRTUAL_ENV="$HOME_DIR/.venv"
+        export PATH="$VIRTUAL_ENV/bin:$PATH"
+    fi
+}
+
+install_go_deps() {
+    [ -f go.mod ] || return 0
+    local sum; sum="$(hash_of go.mod go.sum)-$(go env GOVERSION)"
+    stamp_ok go "$sum" && return 0
+    step "go mod download..."
+    if go mod download; then stamp_set go "$sum"; ok "Modul Go terunduh."
+    else warn "go mod download gagal. Server tetap dijalankan."; fi
+}
+
+if is_on "${INSTALL_DEPS:-1}"; then
+    case "$RUNTIME" in
+        node)   install_node_deps ;;
+        python) install_python_deps ;;
+        go)     install_go_deps ;;
+    esac
+elif [ "$RUNTIME" = "python" ] && [ -d .venv ]; then
+    export VIRTUAL_ENV="$HOME_DIR/.venv"; export PATH="$VIRTUAL_ENV/bin:$PATH"
+fi
+
+if [ "$RUNTIME" = "node" ]; then
+    if [ -z "${NODE_OPTIONS:-}" ] && [ "$MEM" -ge 256 ]; then
+        export NODE_OPTIONS="--max-old-space-size=$(( MEM * 3 / 4 ))"
+    fi
+    if [ -x /usr/bin/chromium ]; then
+        export PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
+               CHROME_BIN=/usr/bin/chromium PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+    fi
+fi
+
+REDIS_PID=""
+if [ "${REDIS_MODE:-off}" = "local" ]; then
+    redis_bin="$(command -v redis-server || command -v valkey-server || true)"
+    if [ -z "$redis_bin" ]; then
+        warn "Redis tidak ada di image ini."
+    else
+        rmem=$(( MEM / 8 )); [ "$rmem" -lt 32 ] && rmem=32; [ "$rmem" -gt 512 ] && rmem=512
+        mkdir -p "$HOME_DIR/.redis"
+        "$redis_bin" --bind 127.0.0.1 --port 6379 --dir "$HOME_DIR/.redis" \
+            --logfile "$HOME_DIR/.redis/redis.log" --save "300 1" --appendonly no \
+            --maxmemory "${rmem}mb" --protected-mode yes &
+        REDIS_PID=$!
+        for _ in $(seq 1 20); do
+            (exec 9<>/dev/tcp/127.0.0.1/6379) 2>/dev/null && break
+            kill -0 "$REDIS_PID" 2>/dev/null || break
+            sleep 0.5
+        done
+        if (exec 9<>/dev/tcp/127.0.0.1/6379) 2>/dev/null; then
+            export REDIS_URL="redis://127.0.0.1:6379" REDIS_HOST=127.0.0.1 REDIS_PORT=6379
+            ok "Redis lokal aktif di 127.0.0.1:6379 (REDIS_URL sudah diset, batas ${rmem}MB)"
+        else
+            warn "Redis gagal start, lihat .redis/redis.log"
+            REDIS_PID=""
+        fi
+    fi
+fi
+
+CMD="${CMD_RUN:-}"
+if [ -z "$CMD" ]; then
+    case "$RUNTIME" in
+        node)
+            if [ -f package.json ] && [ "$(jq -r '.scripts.start // empty' package.json 2>/dev/null)" != "" ]; then
+                CMD="npm start"
+            else
+                for f in index.js main.js bot.js app.js server.js index.mjs; do
+                    [ -f "$f" ] && { CMD="node $f"; break; }
+                done
+            fi ;;
+        python)
+            for f in main.py app.py bot.py index.py; do
+                [ -f "$f" ] && { CMD="python $f"; break; }
+            done ;;
+        go) [ -f go.mod ] && CMD="go run ." ;;
+    esac
+fi
+
+stop_redis() { [ -n "$REDIS_PID" ] && kill "$REDIS_PID" 2>/dev/null; return 0; }
+
+if [ -z "$CMD" ]; then
+    err "Tidak ada perintah untuk dijalankan. Isi variabel CMD_RUN (contoh: node index.js) atau upload file project."
+    stop_redis
+    exit 1
+fi
+
+case "$RUNTIME" in
+    node)   echo "Node $(node -v) | npm $(npm -v)" ;;
+    python) python3 -V ;;
+    go)     go version ;;
+esac
+
+exec 3<&0
+STOPPING=0
+trap 'STOPPING=1' INT TERM
+
+CONSOLE_PID=""
+if is_on "${ENABLE_CONSOLE:-0}"; then
+    ok "Perintah console aktif, perintah yang kamu ketik dijalankan di folder server."
+    (
+        while IFS= read -r line <&3; do
+            [ -z "$line" ] && continue
+            bash -c "$line" 2>&1
+        done
+    ) &
+    CONSOLE_PID=$!
+fi
+
+echo "Menjalankan aplikasi: $CMD"
+if [ -n "$CONSOLE_PID" ]; then
+    bash -c "$CMD" </dev/null &
+else
+    bash -c "$CMD" <&3 &
+fi
+APP_PID=$!
+
+rc=0
+while :; do
+    wait "$APP_PID"; rc=$?
+    kill -0 "$APP_PID" 2>/dev/null || break
+done
+
+[ -n "$CONSOLE_PID" ] && kill "$CONSOLE_PID" 2>/dev/null
+stop_redis
+if [ "$STOPPING" = "1" ]; then
+    echo "Server dihentikan."
+    exit 0
+fi
+[ "$rc" -ne 0 ] && err "Aplikasi berhenti dengan kode $rc."
+exit "$rc"
