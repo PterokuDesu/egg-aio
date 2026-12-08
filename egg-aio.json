@@ -3,50 +3,128 @@
         "version": "PTDL_v2",
         "update_url": null
     },
-    "exported_at": "2026-12-08T00:47:51+00:00",
+    "exported_at": "2026-12-08T02:37:54+00:00",
     "name": "AIO (All-in-One)",
     "author": "support@pterokudesu.com",
-    "description": "Runtime lengkap untuk bot dan aplikasi: Node.js (plus Bun, Deno, PM2, Chromium), Python (plus uv), Go. Sudah termasuk FFmpeg, ImageMagick, libvips, WebP, Tesseract OCR, dan Redis opsional. Pilih versi lewat Docker Image.",
+    "description": "Satu egg untuk Node.js, Python, PHP (WordPress, Laravel), Go, Java, Ruby, Rust, dan .NET. Sudah termasuk FFmpeg, ImageMagick, Tesseract, Chromium, dan Redis opsional. Versi lain diunduh otomatis lewat variabel.",
     "features": null,
     "docker_images": {
-        "Node.js 24 (LTS)": "ghcr.io/pterokudesu/egg-aio:node-24",
-        "Node.js 26 (LTS)": "ghcr.io/pterokudesu/egg-aio:node-26",
-        "Node.js 22 (LTS)": "ghcr.io/pterokudesu/egg-aio:node-22",
-        "Node.js 25 (EOL)": "ghcr.io/pterokudesu/egg-aio:node-25",
-        "Node.js 20 (EOL)": "ghcr.io/pterokudesu/egg-aio:node-20",
-        "Python 3.13": "ghcr.io/pterokudesu/egg-aio:python-3.13",
-        "Python 3.15": "ghcr.io/pterokudesu/egg-aio:python-3.15",
-        "Python 3.14": "ghcr.io/pterokudesu/egg-aio:python-3.14",
-        "Python 3.12": "ghcr.io/pterokudesu/egg-aio:python-3.12",
-        "Python 3.11": "ghcr.io/pterokudesu/egg-aio:python-3.11",
-        "Python 3.10 (EOL)": "ghcr.io/pterokudesu/egg-aio:python-3.10",
-        "Go 1.27": "ghcr.io/pterokudesu/egg-aio:go-1.27",
-        "Go 1.26": "ghcr.io/pterokudesu/egg-aio:go-1.26"
+        "AIO (All-in-One)": "ghcr.io/pterokudesu/egg-aio:latest"
     },
     "file_denylist": [],
     "startup": "aio-start",
     "config": {
         "files": "{}",
-        "startup": "{\n    \"done\": \"Menjalankan aplikasi\",\n    \"userInteraction\": []\n}",
+        "startup": "{\n    \"done\": \"$ \",\n    \"userInteraction\": []\n}",
         "logs": "{}",
         "stop": "^C"
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/sh\nmkdir -p /mnt/server\necho \"Instalasi selesai. Upload file project, isi CMD_RUN, lalu nyalakan server.\"\n",
+            "script": "#!/bin/sh\nset -u\ncd /mnt/server || exit 1\n\nif [ \"${WORDPRESS:-0}\" = \"1\" ] || [ \"${WORDPRESS:-0}\" = \"true\" ]; then\n    mkdir -p public_html\n    if [ -n \"$(ls -A public_html 2>/dev/null)\" ]; then\n        echo \"[PERINGATAN] public_html tidak kosong, pemasangan WordPress dilewati.\"\n    else\n        echo \"Mengunduh WordPress...\"\n        curl -fsSL -o /tmp/wordpress.tar.gz https://wordpress.org/latest.tar.gz \\\n            || { echo \"[ERROR] Gagal mengunduh WordPress.\"; exit 1; }\n\n        expected=\"$(curl -fsSL https://wordpress.org/latest.tar.gz.sha1 2>/dev/null || true)\"\n        expected=\"${expected%% *}\"\n        if [ -n \"$expected\" ]; then\n            actual=\"$(sha1sum /tmp/wordpress.tar.gz | cut -d' ' -f1)\"\n            if [ \"$expected\" != \"$actual\" ]; then\n                echo \"[ERROR] Checksum WordPress tidak cocok, instalasi dibatalkan.\"\n                exit 1\n            fi\n        else\n            echo \"[PERINGATAN] Checksum WordPress tidak bisa diambil, lanjut tanpa verifikasi.\"\n        fi\n\n        tar -xzf /tmp/wordpress.tar.gz -C public_html --strip-components=1 \\\n            || { echo \"[ERROR] Gagal mengekstrak WordPress.\"; exit 1; }\n        rm -f /tmp/wordpress.tar.gz\n        echo \"WordPress terpasang di public_html. Set LANGUAGE ke php atau biarkan auto.\"\n    fi\nfi\n\necho \"Instalasi selesai.\"\n",
             "container": "ghcr.io/pterodactyl/installers:alpine",
             "entrypoint": "ash"
         }
     },
     "variables": [
         {
+            "name": "Bahasa",
+            "description": "auto, node, python, php, go, java, dotnet, ruby, atau rust. Auto membaca file project (package.json, requirements.txt, go.mod, pom.xml, Gemfile, Cargo.toml, folder public_html, dst). Untuk hosting website PHP (WordPress, Laravel) pilih php.",
+            "env_variable": "LANGUAGE",
+            "default_value": "auto",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:auto,node,python,php,go,java,dotnet,ruby,rust",
+            "field_type": "text"
+        },
+        {
             "name": "Perintah menjalankan",
-            "description": "Perintah untuk menjalankan aplikasi, contoh: node index.js, npm start, python main.py, go run ., bun run index.ts. Kosongkan untuk deteksi otomatis (npm start, index.js, main.py, dst).",
+            "description": "Contoh: node index.js, python main.py, java -jar bot.jar, dotnet run, bun run index.ts. Kosongkan untuk perintah otomatis sesuai bahasa. Untuk php, kosong berarti website (Nginx + PHP-FPM).",
             "env_variable": "CMD_RUN",
             "default_value": "",
             "user_viewable": true,
             "user_editable": true,
             "rules": "nullable|string|max:300",
+            "field_type": "text"
+        },
+        {
+            "name": "Versi Node.js",
+            "description": "Kosong = 24. Isi nomor versi, contoh 22, 20, 18, atau 22.5.1. Versi selain bawaan diunduh sekali ke folder .runtimes.",
+            "env_variable": "NODE_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:20|regex:/^[A-Za-z0-9._-]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Versi Python",
+            "description": "Kosong = 3.13. Contoh: 3.12, 3.11, 3.10.",
+            "env_variable": "PYTHON_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:20|regex:/^[A-Za-z0-9._-]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Versi PHP",
+            "description": "Kosong = 8.4. Pilihan: 8.3, 8.4, 8.5.",
+            "env_variable": "PHP_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|in:8.3,8.4,8.5",
+            "field_type": "text"
+        },
+        {
+            "name": "Versi Go",
+            "description": "Kosong = 1.27. Contoh: 1.26.",
+            "env_variable": "GO_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:20|regex:/^[A-Za-z0-9._-]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Versi Java",
+            "description": "Kosong = 21. Pilihan umum: 8, 11, 17, 21, 25 (Eclipse Temurin).",
+            "env_variable": "JAVA_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:3|regex:/^[0-9]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Versi .NET",
+            "description": "Kosong = 10.0 (saat bahasa dotnet). Contoh: 9.0, 8.0. Diunduh sekali, ukurannya sekitar 300 MB.",
+            "env_variable": "DOTNET_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:20|regex:/^[A-Za-z0-9._-]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Versi Ruby",
+            "description": "Kosong = 3.4. Versi lain dibangun dari source saat pertama kali dan butuh beberapa menit.",
+            "env_variable": "RUBY_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:20|regex:/^[A-Za-z0-9._-]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Versi Rust",
+            "description": "Kosong = stable (saat bahasa rust). Contoh: 1.90.0, beta, nightly.",
+            "env_variable": "RUST_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:20|regex:/^[A-Za-z0-9._-]*$/",
             "field_type": "text"
         },
         {
@@ -101,7 +179,7 @@
         },
         {
             "name": "Pasang dependensi otomatis",
-            "description": "0 = tidak, 1 = ya. Node.js: npm/pnpm/yarn/bun sesuai file lock. Python: requirements.txt ke folder .venv. Go: go mod download. Hanya dijalankan ulang jika file dependensi berubah.",
+            "description": "0 = tidak, 1 = ya. npm/pnpm/yarn/bun, requirements.txt (ke .venv), go mod, Composer, dan Bundler. Hanya dijalankan ulang jika file dependensinya berubah.",
             "env_variable": "INSTALL_DEPS",
             "default_value": "1",
             "user_viewable": true,
@@ -121,8 +199,88 @@
         },
         {
             "name": "Perintah console",
-            "description": "0 = tidak, 1 = ya. Jika aktif, perintah yang kamu ketik di Console panel dijalankan di folder server (contoh: npm install paket, pm2 list). Aplikasi tidak menerima input dari Console saat ini aktif.",
+            "description": "0 = tidak, 1 = ya. Perintah yang kamu ketik di Console panel dijalankan di folder project (contoh: npm install paket, composer require, php artisan migrate). Aplikasi tidak menerima input dari Console saat ini aktif.",
             "env_variable": "ENABLE_CONSOLE",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Pasang WordPress",
+            "description": "0 = tidak, 1 = ya. Hanya dipakai saat install atau reinstall dan hanya jika public_html kosong. WordPress butuh database MySQL/MariaDB.",
+            "env_variable": "WORDPRESS",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "PHP: subfolder publik",
+            "description": "Hanya bahasa php. Kosongkan untuk memakai public_html langsung, isi 'public' untuk Laravel.",
+            "env_variable": "PUBLIC_DIR",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:100|regex:/^[A-Za-z0-9_.\\/-]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "PHP: batas memori",
+            "description": "memory_limit per skrip PHP, contoh 128M, 256M, 512M.",
+            "env_variable": "PHP_MEMORY_LIMIT",
+            "default_value": "256M",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|regex:/^[0-9]{2,4}M$/",
+            "field_type": "text"
+        },
+        {
+            "name": "PHP: ukuran upload maksimal",
+            "description": "Batas upload lewat PHP dan Nginx, contoh 64M atau 256M.",
+            "env_variable": "UPLOAD_MAX_SIZE",
+            "default_value": "64M",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|regex:/^[0-9]{1,4}M$/",
+            "field_type": "text"
+        },
+        {
+            "name": "PHP: batas waktu skrip (detik)",
+            "description": "max_execution_time PHP, antara 10 dan 300.",
+            "env_variable": "MAX_EXECUTION_TIME",
+            "default_value": "60",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:10,300",
+            "field_type": "text"
+        },
+        {
+            "name": "PHP: log akses Nginx",
+            "description": "0 = tidak, 1 = ya. Ditulis ke logs/access.log.",
+            "env_variable": "ACCESS_LOG",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "PHP: IP asli di belakang Cloudflare",
+            "description": "0 = tidak, 1 = ya. Aktifkan jika domain memakai proxy Cloudflare (awan oranye).",
+            "env_variable": "CLOUDFLARE",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "PHP: tampilkan error",
+            "description": "0 = tidak, 1 = ya. Hanya untuk debugging.",
+            "env_variable": "PHP_DISPLAY_ERRORS",
             "default_value": "0",
             "user_viewable": true,
             "user_editable": true,

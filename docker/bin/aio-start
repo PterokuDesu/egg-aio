@@ -2,7 +2,9 @@
 set -u
 
 HOME_DIR="${AIO_HOME:-/home/container}"
-RUNTIME="${AIO_RUNTIME:-node}"
+LIB="${AIO_LIB:-/opt/aio}"
+RT="$HOME_DIR/.runtimes"
+STATE="$HOME_DIR/.cache/aio"
 cd "$HOME_DIR" || exit 1
 
 G=$'\033[0;32m'; Y=$'\033[1;33m'; R=$'\033[0;31m'; D=$'\033[2m'; N=$'\033[0m'
@@ -12,47 +14,134 @@ err()  { echo -e "${R}[ERROR]${N} $*"; }
 step() { echo -e "${D}> $*${N}"; }
 is_on() { [ "${1:-0}" = "1" ] || [ "${1:-0}" = "true" ]; }
 
+. "$LIB/lib/runtimes.sh" || exit 1
+
 MEM="${SERVER_MEMORY:-512}"
 [[ "$MEM" =~ ^[0-9]+$ ]] && [ "$MEM" -gt 0 ] || MEM=512
+mkdir -p "$STATE"
 
-mkdir -p "$HOME_DIR/.aio" "$HOME_DIR/.cache" "$HOME_DIR/tmp"
-export TMPDIR="${TMPDIR:-/tmp}"
+LANGUAGE="${LANGUAGE:-auto}"
+case "$LANGUAGE" in
+    auto|node|python|php|go|java|dotnet|ruby|rust) ;;
+    *) warn "LANGUAGE '$LANGUAGE' tidak dikenal, memakai auto."; LANGUAGE=auto ;;
+esac
 
 if [ -n "${GIT_ACCESS_TOKEN:-}" ]; then export GIT_ASKPASS=/usr/local/bin/git-askpass; fi
 export GIT_TERMINAL_PROMPT=0
 
-has_user_files() { [ -n "$(find "$HOME_DIR" -mindepth 1 -maxdepth 1 ! -name '.*' -print -quit)" ]; }
+CLONE_DIR="$HOME_DIR"
+[ "$LANGUAGE" = "php" ] && CLONE_DIR="$HOME_DIR/public_html"
+mkdir -p "$CLONE_DIR"
+
+has_user_files() { [ -n "$(find "$1" -mindepth 1 -maxdepth 1 ! -name '.*' -print -quit)" ]; }
 
 if [ -n "${GIT_ADDRESS:-}" ]; then
-    if [ ! -d "$HOME_DIR/.git" ]; then
-        if ! has_user_files; then
+    if [ ! -d "$CLONE_DIR/.git" ]; then
+        if ! has_user_files "$CLONE_DIR"; then
             step "Clone repository..."
             branch_args=()
             [ -n "${GIT_BRANCH:-}" ] && branch_args=(--branch "$GIT_BRANCH")
-            rm -rf "$HOME_DIR/.aio/clone"
-            if timeout 300 git clone --depth 1 "${branch_args[@]}" "$GIT_ADDRESS" "$HOME_DIR/.aio/clone"; then
-                cp -a "$HOME_DIR/.aio/clone/." "$HOME_DIR/"
-                rm -rf "$HOME_DIR/.aio/clone"
-                ok "Repository berhasil di-clone."
+            rm -rf "$STATE/clone"
+            if timeout 300 git clone --depth 1 "${branch_args[@]}" "$GIT_ADDRESS" "$STATE/clone"; then
+                cp -a "$STATE/clone/." "$CLONE_DIR/"
             else
                 err "Clone gagal. Cek alamat repo, branch, username, dan token."
-                rm -rf "$HOME_DIR/.aio/clone"
             fi
+            rm -rf "$STATE/clone"
         else
             warn "Folder server sudah berisi file dan bukan repo Git, clone dilewati."
         fi
     elif is_on "${AUTO_UPDATE:-0}"; then
-        step "Auto update (git pull)..."
-        if timeout 180 git pull --ff-only; then
-            ok "Repository sudah terbaru."
-        else
-            warn "git pull gagal (ada perubahan lokal atau konflik). Server tetap dijalankan."
-        fi
+        step "git pull..."
+        timeout 180 git -C "$CLONE_DIR" pull --ff-only || warn "git pull gagal (ada perubahan lokal atau konflik). Server tetap dijalankan."
     fi
 fi
 
-stamp_ok() { [ -f "$HOME_DIR/.aio/$1.stamp" ] && [ "$(cat "$HOME_DIR/.aio/$1.stamp")" = "$2" ]; }
-stamp_set() { printf '%s' "$2" > "$HOME_DIR/.aio/$1.stamp"; }
+detect_lang() {
+    if [ "$LANGUAGE" != "auto" ]; then echo "$LANGUAGE"; return; fi
+    if has_user_files "$HOME_DIR/public_html" 2>/dev/null; then echo php; return; fi
+    if   [ -f package.json ]; then echo node
+    elif [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f main.py ] || [ -f app.py ] || [ -f bot.py ]; then echo python
+    elif [ -f go.mod ]; then echo go
+    elif [ -f pom.xml ] || compgen -G 'build.gradle*' >/dev/null || compgen -G '*.jar' >/dev/null; then echo java
+    elif compgen -G '*.csproj' >/dev/null || compgen -G '*.sln' >/dev/null || compgen -G '*.fsproj' >/dev/null; then echo dotnet
+    elif [ -f Gemfile ] || [ -f main.rb ] || [ -f app.rb ] || [ -f bot.rb ]; then echo ruby
+    elif [ -f Cargo.toml ]; then echo rust
+    fi
+}
+PRIMARY="$(detect_lang)"
+
+activate() {
+    local lang="$1" ver="$2" dest="$3"
+    case "$lang" in
+        node|python) PATH="$dest/bin:$PATH" ;;
+        go)     export GOROOT="$dest"; PATH="$dest/bin:$PATH" ;;
+        java)   export JAVA_HOME="$dest"; PATH="$dest/bin:$PATH" ;;
+        ruby)   PATH="$dest/bin:$PATH" ;;
+        rust)   export RUSTUP_HOME="$dest/rustup" CARGO_HOME="$dest/cargo"; PATH="$dest/cargo/bin:$PATH" ;;
+        dotnet) export DOTNET_ROOT="$dest"; PATH="$dest:$PATH" ;;
+    esac
+    export PATH
+}
+
+use_runtime() {
+    local lang="$1" ver="$2" dest=""
+    if [[ ! "$ver" =~ ^[A-Za-z0-9._-]{1,20}$ ]]; then err "Versi $lang '$ver' tidak valid."; exit 1; fi
+    if [ -d "/opt/rt/$lang/$ver" ]; then dest="/opt/rt/$lang/$ver"
+    elif [ -f "$RT/$lang/$ver/.aio-ok" ]; then dest="$RT/$lang/$ver"
+    else
+        dest="$RT/$lang/$ver"
+        step "Memasang $lang $ver (hanya sekali, disimpan di .runtimes)..."
+        rm -rf "$dest"; mkdir -p "$RT/$lang"
+        if "rt_install_$lang" "$ver" "$dest" && touch "$dest/.aio-ok"; then
+            ok "$lang $ver terpasang."
+        else
+            rm -rf "$dest"
+            err "Gagal memasang $lang $ver. Cek nomor versinya dan koneksi server."
+            exit 1
+        fi
+    fi
+    activate "$lang" "$ver" "$dest"
+}
+
+select_runtime() {
+    local lang="$1" ver="$2" def="$3" on_demand="$4"
+    if [ -n "$ver" ]; then
+        [ "$ver" = "$def" ] && return 0
+        use_runtime "$lang" "$ver"
+    elif [ -n "$on_demand" ] && [ "$PRIMARY" = "$lang" ]; then
+        use_runtime "$lang" "$on_demand"
+    fi
+}
+
+select_runtime node   "${NODE_VERSION:-}"   "${AIO_NODE_DEFAULT:-}"   ""
+select_runtime python "${PYTHON_VERSION:-}" "${AIO_PYTHON_DEFAULT:-}" ""
+select_runtime go     "${GO_VERSION:-}"     "${AIO_GO_DEFAULT:-}"     ""
+select_runtime java   "${JAVA_VERSION:-}"   "${AIO_JAVA_DEFAULT:-}"   ""
+select_runtime ruby   "${RUBY_VERSION:-}"   "${AIO_RUBY_DEFAULT:-}"   ""
+select_runtime dotnet "${DOTNET_VERSION:-}" ""                        "10.0"
+select_runtime rust   "${RUST_VERSION:-}"   ""                        "stable"
+
+php_ver="${PHP_VERSION:-${AIO_PHP_DEFAULT:-8.4}}"
+case "$php_ver" in
+    8.3|8.4|8.5) ;;
+    *) err "PHP_VERSION harus 8.3, 8.4, atau 8.5."; exit 1 ;;
+esac
+mkdir -p "$STATE/php-bin"
+ln -sf "/usr/bin/php$php_ver" "$STATE/php-bin/php"
+ln -sf "/usr/sbin/php-fpm$php_ver" "$STATE/php-bin/php-fpm"
+export PATH="$STATE/php-bin:$PATH"
+
+export GEM_HOME="$HOME_DIR/.gem/ruby" BUNDLE_PATH="$HOME_DIR/.gem/bundle"
+export PATH="$GEM_HOME/bin:$PATH"
+
+APP_DIR="$HOME_DIR"
+[ "$PRIMARY" = "php" ] && APP_DIR="$HOME_DIR/public_html"
+mkdir -p "$APP_DIR"
+cd "$APP_DIR" || exit 1
+
+stamp_ok() { [ -f "$STATE/$1.stamp" ] && [ "$(cat "$STATE/$1.stamp")" = "$2" ]; }
+stamp_set() { printf '%s' "$2" > "$STATE/$1.stamp"; }
 hash_of() { cat "$@" 2>/dev/null | sha256sum | cut -d' ' -f1; }
 
 install_node_deps() {
@@ -64,10 +153,8 @@ install_node_deps() {
     elif [ -f bun.lock ];       then mgr="bun";  lock="bun.lock"
     elif [ -f package-lock.json ]; then lock="package-lock.json"
     fi
-    local sum
-    sum="$(hash_of package.json ${lock:+"$lock"})-$(node -v)"
+    local sum; sum="$(hash_of package.json ${lock:+"$lock"})-$(node -v)"
     if [ -d node_modules ] && stamp_ok node "$sum"; then return 0; fi
-    step "Memasang dependensi dengan $mgr..."
     local rc=0
     case "$mgr" in
         pnpm) pnpm install --no-frozen-lockfile || rc=$? ;;
@@ -75,65 +162,63 @@ install_node_deps() {
         bun)  bun install || rc=$? ;;
         *)    npm install --no-audit --no-fund || rc=$? ;;
     esac
-    if [ "$rc" -eq 0 ]; then stamp_set node "$sum"; ok "Dependensi terpasang."
-    else warn "Pemasangan dependensi gagal ($mgr, kode $rc). Server tetap dijalankan."; fi
+    if [ "$rc" -eq 0 ]; then stamp_set node "$sum"; else warn "Pemasangan dependensi gagal ($mgr, kode $rc). Server tetap dijalankan."; fi
 }
 
 install_python_deps() {
-    local ver
-    ver="$(python3 -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])')"
+    local ver; ver="$(python3 -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])')"
     if [ -f requirements.txt ]; then
-        if [ -d .venv ] && [ "$(cat .venv/.aio-python 2>/dev/null)" != "$ver" ]; then
-            step "Versi Python berubah ($ver), membuat ulang .venv..."
-            rm -rf .venv
-        fi
+        if [ -d .venv ] && [ "$(cat .venv/.aio-python 2>/dev/null)" != "$ver" ]; then rm -rf .venv; fi
         if [ ! -d .venv ]; then
             uv venv --quiet --python "$(command -v python3)" .venv || { warn "Gagal membuat .venv."; return 0; }
             echo "$ver" > .venv/.aio-python
         fi
         local sum; sum="$(hash_of requirements.txt)-$ver"
         if ! stamp_ok python "$sum"; then
-            step "Memasang requirements.txt..."
-            if VIRTUAL_ENV="$HOME_DIR/.venv" uv pip install --quiet -r requirements.txt; then
-                stamp_set python "$sum"; ok "Dependensi terpasang."
-            else
-                warn "Pemasangan requirements.txt gagal. Server tetap dijalankan."
-            fi
+            if VIRTUAL_ENV="$APP_DIR/.venv" uv pip install --quiet -r requirements.txt; then stamp_set python "$sum"
+            else warn "Pemasangan requirements.txt gagal. Server tetap dijalankan."; fi
         fi
     fi
-    if [ -d .venv ]; then
-        export VIRTUAL_ENV="$HOME_DIR/.venv"
-        export PATH="$VIRTUAL_ENV/bin:$PATH"
-    fi
+    if [ -d .venv ]; then export VIRTUAL_ENV="$APP_DIR/.venv"; export PATH="$VIRTUAL_ENV/bin:$PATH"; fi
 }
 
 install_go_deps() {
     [ -f go.mod ] || return 0
     local sum; sum="$(hash_of go.mod go.sum)-$(go env GOVERSION)"
     stamp_ok go "$sum" && return 0
-    step "go mod download..."
-    if go mod download; then stamp_set go "$sum"; ok "Modul Go terunduh."
-    else warn "go mod download gagal. Server tetap dijalankan."; fi
+    if go mod download; then stamp_set go "$sum"; else warn "go mod download gagal. Server tetap dijalankan."; fi
+}
+
+install_php_deps() {
+    [ -f composer.json ] || return 0
+    if [ ! -f vendor/autoload.php ] || [ composer.lock -nt vendor/autoload.php ]; then
+        COMPOSER_HOME="$STATE/composer" COMPOSER_CACHE_DIR="$STATE/composer/cache" \
+            composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader \
+            || warn "composer install gagal. Server tetap dijalankan."
+    fi
+}
+
+install_ruby_deps() {
+    [ -f Gemfile ] || return 0
+    local sum; sum="$(hash_of Gemfile Gemfile.lock)-$(ruby -v | cut -d' ' -f2)"
+    stamp_ok ruby "$sum" && return 0
+    if bundle install --quiet; then stamp_set ruby "$sum"; else warn "bundle install gagal. Server tetap dijalankan."; fi
 }
 
 if is_on "${INSTALL_DEPS:-1}"; then
-    case "$RUNTIME" in
+    case "$PRIMARY" in
         node)   install_node_deps ;;
         python) install_python_deps ;;
         go)     install_go_deps ;;
+        php)    is_on "${COMPOSER_INSTALL:-1}" && install_php_deps ;;
+        ruby)   install_ruby_deps ;;
     esac
-elif [ "$RUNTIME" = "python" ] && [ -d .venv ]; then
-    export VIRTUAL_ENV="$HOME_DIR/.venv"; export PATH="$VIRTUAL_ENV/bin:$PATH"
+elif [ "$PRIMARY" = "python" ] && [ -d .venv ]; then
+    export VIRTUAL_ENV="$APP_DIR/.venv"; export PATH="$VIRTUAL_ENV/bin:$PATH"
 fi
 
-if [ "$RUNTIME" = "node" ]; then
-    if [ -z "${NODE_OPTIONS:-}" ] && [ "$MEM" -ge 256 ]; then
-        export NODE_OPTIONS="--max-old-space-size=$(( MEM * 3 / 4 ))"
-    fi
-    if [ -x /usr/bin/chromium ]; then
-        export PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
-               CHROME_BIN=/usr/bin/chromium PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-    fi
+if [ -z "${NODE_OPTIONS:-}" ] && [ "$MEM" -ge 256 ]; then
+    export NODE_OPTIONS="--max-old-space-size=$(( MEM * 3 / 4 ))"
 fi
 
 REDIS_PID=""
@@ -155,46 +240,47 @@ if [ "${REDIS_MODE:-off}" = "local" ]; then
         done
         if (exec 9<>/dev/tcp/127.0.0.1/6379) 2>/dev/null; then
             export REDIS_URL="redis://127.0.0.1:6379" REDIS_HOST=127.0.0.1 REDIS_PORT=6379
-            ok "Redis lokal aktif di 127.0.0.1:6379 (REDIS_URL sudah diset, batas ${rmem}MB)"
         else
             warn "Redis gagal start, lihat .redis/redis.log"
             REDIS_PID=""
         fi
     fi
 fi
+stop_redis() { [ -n "$REDIS_PID" ] && kill "$REDIS_PID" 2>/dev/null; return 0; }
 
 CMD="${CMD_RUN:-}"
 if [ -z "$CMD" ]; then
-    case "$RUNTIME" in
+    heap=$(( MEM * 3 / 4 ))
+    case "$PRIMARY" in
         node)
-            if [ -f package.json ] && [ "$(jq -r '.scripts.start // empty' package.json 2>/dev/null)" != "" ]; then
+            if [ -f package.json ] && [ -n "$(jq -r '.scripts.start // empty' package.json 2>/dev/null)" ]; then
                 CMD="npm start"
             else
                 for f in index.js main.js bot.js app.js server.js index.mjs; do
                     [ -f "$f" ] && { CMD="node $f"; break; }
                 done
             fi ;;
-        python)
-            for f in main.py app.py bot.py index.py; do
-                [ -f "$f" ] && { CMD="python $f"; break; }
-            done ;;
-        go) [ -f go.mod ] && CMD="go run ." ;;
+        python) for f in main.py app.py bot.py index.py; do [ -f "$f" ] && { CMD="python $f"; break; }; done ;;
+        go)     [ -f go.mod ] && CMD="go run ." ;;
+        java)
+            jars=( *.jar )
+            if [ -e "${jars[0]}" ] && [ "${#jars[@]}" -eq 1 ]; then CMD="java -Xmx${heap}M -jar ${jars[0]}"; fi ;;
+        dotnet) CMD="dotnet run" ;;
+        ruby)   for f in main.rb app.rb bot.rb index.rb; do [ -f "$f" ] && { CMD="ruby $f"; break; }; done ;;
+        rust)   CMD="cargo run --release" ;;
+        php)    CMD="" ;;
     esac
 fi
 
-stop_redis() { [ -n "$REDIS_PID" ] && kill "$REDIS_PID" 2>/dev/null; return 0; }
+if [ "$PRIMARY" = "php" ] && [ -z "$CMD" ]; then
+    exec aio-php-web
+fi
 
 if [ -z "$CMD" ]; then
-    err "Tidak ada perintah untuk dijalankan. Isi variabel CMD_RUN (contoh: node index.js) atau upload file project."
+    err "Tidak ada yang bisa dijalankan. Isi CMD_RUN (contoh: node index.js) atau pilih LANGUAGE dan upload project."
     stop_redis
     exit 1
 fi
-
-case "$RUNTIME" in
-    node)   echo "Node $(node -v) | npm $(npm -v)" ;;
-    python) python3 -V ;;
-    go)     go version ;;
-esac
 
 exec 3<&0
 STOPPING=0
@@ -202,7 +288,6 @@ trap 'STOPPING=1' INT TERM
 
 CONSOLE_PID=""
 if is_on "${ENABLE_CONSOLE:-0}"; then
-    ok "Perintah console aktif, perintah yang kamu ketik dijalankan di folder server."
     (
         while IFS= read -r line <&3; do
             [ -z "$line" ] && continue
@@ -212,7 +297,7 @@ if is_on "${ENABLE_CONSOLE:-0}"; then
     CONSOLE_PID=$!
 fi
 
-echo "Menjalankan aplikasi: $CMD"
+echo "$ $CMD"
 if [ -n "$CONSOLE_PID" ]; then
     env --default-signal=INT,QUIT bash -c "$CMD" </dev/null &
 else
@@ -228,9 +313,6 @@ done
 
 [ -n "$CONSOLE_PID" ] && kill "$CONSOLE_PID" 2>/dev/null
 stop_redis
-if [ "$STOPPING" = "1" ]; then
-    echo "Server dihentikan."
-    exit 0
-fi
+[ "$STOPPING" = "1" ] && exit 0
 [ "$rc" -ne 0 ] && err "Aplikasi berhenti dengan kode $rc."
 exit "$rc"

@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+set -u
+
+HOME_DIR="${AIO_HOME:-/home/container}"
+LIB="${AIO_LIB:-/opt/aio}"
+RENDER_ONLY=0
+[ "${1:-}" = "--render-only" ] && RENDER_ONLY=1
+
+G=$'\033[0;32m'; Y=$'\033[1;33m'; R=$'\033[0;31m'; D=$'\033[2m'; N=$'\033[0m'
+ok()   { echo -e "${G}[OK]${N} $*"; }
+warn() { echo -e "${Y}[PERINGATAN]${N} $*"; }
+err()  { echo -e "${R}[ERROR]${N} $*"; }
+step() { echo -e "${D}> $*${N}"; }
+
+PORT="${SERVER_PORT:-8080}"
+MEM="${SERVER_MEMORY:-512}"
+[[ "$MEM" =~ ^[0-9]+$ ]] && [ "$MEM" -gt 0 ] || MEM=512
+
+PUBLIC_DIR="${PUBLIC_DIR:-}"
+PUBLIC_DIR="${PUBLIC_DIR#/}"; PUBLIC_DIR="${PUBLIC_DIR%/}"
+if [[ "$PUBLIC_DIR" == *..* || ! "$PUBLIC_DIR" =~ ^[A-Za-z0-9_./-]*$ ]]; then
+    warn "Folder publik '$PUBLIC_DIR' tidak valid, memakai public_html langsung."
+    PUBLIC_DIR=""
+fi
+
+PHP_MEMORY_LIMIT="${PHP_MEMORY_LIMIT:-256M}"
+[[ "$PHP_MEMORY_LIMIT" =~ ^[0-9]{2,4}M$ ]] || { warn "PHP_MEMORY_LIMIT tidak valid, pakai 256M."; PHP_MEMORY_LIMIT="256M"; }
+UPLOAD_MAX_SIZE="${UPLOAD_MAX_SIZE:-64M}"
+[[ "$UPLOAD_MAX_SIZE" =~ ^[0-9]{1,4}M$ ]] || { warn "UPLOAD_MAX_SIZE tidak valid, pakai 64M."; UPLOAD_MAX_SIZE="64M"; }
+MAX_EXECUTION_TIME="${MAX_EXECUTION_TIME:-60}"
+[[ "$MAX_EXECUTION_TIME" =~ ^[0-9]{1,3}$ ]] || { warn "MAX_EXECUTION_TIME tidak valid, pakai 60."; MAX_EXECUTION_TIME=60; }
+
+is_on() { [ "${1:-0}" = "1" ] || [ "${1:-0}" = "true" ]; }
+
+TMPD="$HOME_DIR/.cache/aio/tmp"
+mkdir -p "$HOME_DIR"/{public_html,logs,config/nginx.d,config/php.d} \
+         "$TMPD"/{sessions,nginx/body,nginx/proxy,nginx/fastcgi,nginx/uwsgi,nginx/scgi}
+APP_DIR="$HOME_DIR/public_html"
+DOCROOT="$APP_DIR${PUBLIC_DIR:+/$PUBLIC_DIR}"
+
+# bersihkan sisa proses sebelumnya (sessions sengaja TIDAK dihapus)
+rm -f "$TMPD"/php-fpm.sock "$TMPD"/*.pid
+find "$TMPD/nginx" -type f -mtime +1 -delete 2>/dev/null
+
+mkdir -p "$DOCROOT"
+if [ -z "$(ls -A "$DOCROOT" 2>/dev/null)" ]; then
+    cp "$LIB/defaults/index.php" "$DOCROOT/index.php"
+fi
+
+WORKERS=1; [ "$MEM" -ge 1024 ] && WORKERS=2
+# Perkiraan: sisakan 128MB untuk nginx+master, sekitar 64MB per worker PHP; batas 2..24
+MAX_CHILDREN=$(( (MEM - 128) / 64 ))
+[ "$MAX_CHILDREN" -lt 2 ] && MAX_CHILDREN=2
+[ "$MAX_CHILDREN" -gt 24 ] && MAX_CHILDREN=24
+TERMINATE=$(( MAX_EXECUTION_TIME + 10 ))
+
+ACCESS_LOG_PATH="off"
+if is_on "${ACCESS_LOG:-0}"; then
+    ACCESS_LOG_PATH="$HOME_DIR/logs/access.log"
+    if [ -f "$ACCESS_LOG_PATH" ] && [ "$(stat -c %s "$ACCESS_LOG_PATH")" -gt 10485760 ]; then
+        mv -f "$ACCESS_LOG_PATH" "$ACCESS_LOG_PATH.1"
+    fi
+fi
+REAL_IP="# real ip: nonaktif"
+is_on "${CLOUDFLARE:-0}" && REAL_IP="include $LIB/nginx/cloudflare.conf;"
+
+render() {
+    sed -e "s|@@HOME@@|$HOME_DIR|g" \
+        -e "s|@@LIB@@|$LIB|g" \
+        -e "s|@@PORT@@|$PORT|g" \
+        -e "s|@@DOCROOT@@|$DOCROOT|g" \
+        -e "s|@@WORKERS@@|$WORKERS|g" \
+        -e "s|@@MAX_CHILDREN@@|$MAX_CHILDREN|g" \
+        -e "s|@@TERMINATE@@|$TERMINATE|g" \
+        -e "s|@@UPLOAD@@|$UPLOAD_MAX_SIZE|g" \
+        -e "s|@@ACCESS_LOG@@|$ACCESS_LOG_PATH|g" \
+        -e "s|@@REAL_IP@@|$REAL_IP|g" \
+        "$1" > "$2"
+}
+
+RUNTIME="$TMPD"
+NGINX_CONF="$RUNTIME/nginx.conf"
+FPM_CONF="$RUNTIME/php-fpm.conf"
+render "$LIB/nginx/nginx.conf.tpl" "$NGINX_CONF"
+render "$LIB/php/php-fpm.conf.tpl" "$FPM_CONF"
+
+# php.ini dari variabel; dimuat sebelum config/php.d milik pelanggan (yang terakhir menang)
+mkdir -p "$RUNTIME/php-runtime.d"
+POST_MAX="$(( ${UPLOAD_MAX_SIZE%M} + 8 ))M"
+DISPLAY_ERR=0; is_on "${PHP_DISPLAY_ERRORS:-0}" && DISPLAY_ERR=1
+{
+    echo "memory_limit = $PHP_MEMORY_LIMIT"
+    echo "upload_max_filesize = $UPLOAD_MAX_SIZE"
+    echo "post_max_size = $POST_MAX"
+    echo "max_execution_time = $MAX_EXECUTION_TIME"
+    echo "max_input_time = $MAX_EXECUTION_TIME"
+    echo "display_errors = $DISPLAY_ERR"
+    echo "display_startup_errors = $DISPLAY_ERR"
+    echo "session.save_path = $TMPD/sessions"
+    if [[ "${TZ:-}" =~ ^[A-Za-z0-9_+/-]+$ ]] && [ -e "/usr/share/zoneinfo/$TZ" ]; then
+        echo "date.timezone = $TZ"
+    fi
+} > "$RUNTIME/php-runtime.d/10-runtime.ini"
+cp "$LIB/php/zz-webhost.ini" "$RUNTIME/php-runtime.d/05-aio.ini"
+export PHP_INI_SCAN_DIR=":$RUNTIME/php-runtime.d:$HOME_DIR/config/php.d"
+
+if ! php-fpm -t -y "$FPM_CONF" >/dev/null 2>"$RUNTIME/fpm-test.log"; then
+    err "Konfigurasi PHP-FPM bermasalah:"; cat "$RUNTIME/fpm-test.log"; exit 1
+fi
+if ! nginx -t -c "$NGINX_CONF" -p "$HOME_DIR/" -e "$HOME_DIR/logs/error.log" 2>"$RUNTIME/nginx-test.log"; then
+    err "Konfigurasi Nginx bermasalah (cek file di config/nginx.d jika kamu membuatnya):"
+    cat "$RUNTIME/nginx-test.log"; exit 1
+fi
+if [ "$RENDER_ONLY" = "1" ]; then
+    ok "Render dan uji konfigurasi selesai."; exit 0
+fi
+
+exec 3<&0
+
+FPM_PID=""; NGINX_PID=""; CONSOLE_PID=""
+shutdown() {
+    echo "Menghentikan server..."
+    [ -n "$NGINX_PID" ] && kill -QUIT "$NGINX_PID" 2>/dev/null
+    [ -n "$FPM_PID" ] && kill -QUIT "$FPM_PID" 2>/dev/null
+    [ -n "$CONSOLE_PID" ] && kill "$CONSOLE_PID" 2>/dev/null
+    wait "$NGINX_PID" "$FPM_PID" 2>/dev/null
+    exit 0
+}
+trap shutdown INT TERM
+
+php-fpm -F -y "$FPM_CONF" &
+FPM_PID=$!
+nginx -c "$NGINX_CONF" -p "$HOME_DIR/" -e "$HOME_DIR/logs/error.log" &
+NGINX_PID=$!
+
+ready=0
+for _ in $(seq 1 40); do
+    if (exec 9<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then ready=1; break; fi
+    kill -0 "$NGINX_PID" 2>/dev/null || break
+    sleep 0.5
+done
+if [ "$ready" != "1" ]; then
+    err "Nginx tidak berhasil membuka port $PORT."
+    kill "$FPM_PID" "$NGINX_PID" 2>/dev/null; exit 1
+fi
+echo "$ php-fpm + nginx, port $PORT, folder publik ${DOCROOT#"$HOME_DIR"/}"
+
+if is_on "${ENABLE_CONSOLE:-0}"; then
+    (
+        while IFS= read -r line <&3; do
+            [ -z "$line" ] && continue
+            ( cd "$APP_DIR" && bash -c "$line" ) 2>&1
+        done
+    ) &
+    CONSOLE_PID=$!
+fi
+
+while kill -0 "$NGINX_PID" 2>/dev/null && kill -0 "$FPM_PID" 2>/dev/null; do
+    sleep 2 &
+    wait $!
+done
+err "Salah satu proses (nginx/php-fpm) berhenti. Menghentikan server."
+kill "$NGINX_PID" "$FPM_PID" 2>/dev/null
+[ -n "$CONSOLE_PID" ] && kill "$CONSOLE_PID" 2>/dev/null
+wait "$NGINX_PID" "$FPM_PID" 2>/dev/null
+exit 1
