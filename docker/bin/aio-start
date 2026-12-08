@@ -214,9 +214,9 @@ fi
 
 echo "Menjalankan aplikasi: $CMD"
 if [ -n "$CONSOLE_PID" ]; then
-    bash -c "$CMD" </dev/null &
+    env --default-signal=INT,QUIT bash -c "$CMD" </dev/null &
 else
-    bash -c "$CMD" <&3 &
+    env --default-signal=INT,QUIT bash -c "$CMD" <&3 &
 fi
 APP_PID=$!
 

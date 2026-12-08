@@ -49,7 +49,8 @@ echo "== 5. Redis lokal =="
 
 if [ "$RUNTIME" = "node" ]; then
     echo "== 6. Chromium =="
-    "${RUN[@]}" "$IMG" bash -c 'chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --dump-dom about:blank | grep -qi "<html"' || fail "Chromium headless gagal"
+    out="$("${RUN[@]}" "$IMG" chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=/tmp/cr --dump-dom about:blank 2>&1)" || true
+    echo "$out" | grep -qi "<html" || { echo "$out" | tail -n 30; fail "Chromium headless gagal"; }
 fi
 
 echo "== 7. stop bersih (SIGINT) =="
